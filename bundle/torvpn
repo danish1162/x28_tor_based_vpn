@@ -1,0 +1,162 @@
+#!/bin/sh
+# torvpn — turn this OpenWrt router into a Tor "VPN" gateway for the whole LAN.
+# Self-contained: ships its own static tor + lyrebird (obfs4) + bridges.
+# Routes every LAN client's TCP + DNS through Tor (obfs4 -> defeats DPI blocking).
+#
+#   ./torvpn start          # build config, start tor, install transparent-proxy rules
+#   ./torvpn stop           # remove rules, stop tor  (LAN back to normal)
+#   ./torvpn status         # show tor + rules + bootstrap state
+#   ./torvpn test           # check the router's own Tor exit IP
+#   ./torvpn refresh        # re-pull fresh obfs4 bridges is done on the Mac; see notes
+#   ./torvpn router-on      # ALSO route the router's own traffic through Tor
+#
+# UDP (except DNS) cannot traverse Tor — that traffic is dropped by design.
+# /tmp is RAM: re-run `start` after a reboot (or install to persistent storage).
+set -u
+
+DIR="$(cd "$(dirname "$0")" && pwd)"
+TOR="$DIR/tor"
+LYREBIRD="$DIR/lyrebird"
+BRIDGES="$DIR/bridges.obfs4"
+TORRC="/tmp/torvpn.torrc"
+DATADIR="/tmp/torvpn-data"
+LOG="/tmp/torvpn.log"
+PIDF="/tmp/torvpn.pid"
+
+# --- network facts (auto-detected, override via env) ---
+LAN_IF="${LAN_IF:-br0}"
+LAN_NET="${LAN_NET:-192.168.70.0/24}"
+TRANS_PORT=9040
+DNS_PORT=9053
+SOCKS_PORT=9050
+TOR_USER="nobody"
+TOR_UID="$(id -u "$TOR_USER" 2>/dev/null || echo 65534)"
+
+C='\033[0;36m'; G='\033[0;32m'; Y='\033[1;33m'; R='\033[0;31m'; N='\033[0m'
+say(){ printf "${C}[torvpn]${N} %s\n" "$*"; }
+ok(){  printf "${G}[torvpn]${N} %s\n" "$*"; }
+warn(){ printf "${Y}[torvpn]${N} %s\n" "$*"; }
+err(){ printf "${R}[torvpn][ERR]${N} %s\n" "$*" >&2; }
+
+write_torrc(){
+  mkdir -p "$DATADIR"; chown -R "$TOR_USER" "$DATADIR" 2>/dev/null
+  cat > "$TORRC" <<EOF
+User $TOR_USER
+DataDirectory $DATADIR
+Log notice file $LOG
+RunAsDaemon 0
+SocksPort 127.0.0.1:$SOCKS_PORT
+TransPort 0.0.0.0:$TRANS_PORT
+DNSPort 0.0.0.0:$DNS_PORT
+AutomapHostsOnResolve 1
+VirtualAddrNetworkIPv4 10.192.0.0/10
+ClientTransportPlugin obfs4 exec $LYREBIRD
+UseBridges 1
+EOF
+  cat "$BRIDGES" >> "$TORRC"
+}
+
+start_tor(){
+  [ -x "$TOR" ] || { err "missing tor binary: $TOR"; exit 1; }
+  [ -x "$LYREBIRD" ] || { err "missing lyrebird: $LYREBIRD"; exit 1; }
+  if [ -f "$PIDF" ] && kill -0 "$(cat "$PIDF" 2>/dev/null)" 2>/dev/null; then
+    warn "tor already running (pid $(cat "$PIDF"))"; return 0; fi
+  write_torrc
+  say "starting tor (+obfs4) ..."
+  nohup "$TOR" -f "$TORRC" >/tmp/torvpn.stdout 2>&1 </dev/null &
+  echo $! > "$PIDF"
+  # wait for bootstrap
+  i=0; while [ $i -lt 40 ]; do
+    grep -q "Bootstrapped 100%" "$LOG" 2>/dev/null && { ok "Tor bootstrapped (obfs4)."; return 0; }
+    grep -q "Bootstrapped" "$LOG" 2>/dev/null && printf "."
+    sleep 3; i=$((i+1))
+  done
+  warn "tor not at 100% yet — check '$0 status' (bridges may be slow/blocked)."
+}
+
+stop_tor(){
+  if [ -f "$PIDF" ]; then kill "$(cat "$PIDF")" 2>/dev/null; rm -f "$PIDF"; fi
+  kill "$(pidof tor 2>/dev/null)" 2>/dev/null
+  kill "$(pidof lyrebird 2>/dev/null)" 2>/dev/null
+  say "tor stopped."
+}
+
+# --- transparent proxy rules (LAN clients) ---
+rules_add_lan(){
+  say "installing LAN transparent-proxy rules on $LAN_IF ($LAN_NET) ..."
+  # let redirected packets reach local tor
+  iptables -I INPUT 1 -i "$LAN_IF" -p tcp --dport "$TRANS_PORT" -j ACCEPT
+  iptables -I INPUT 1 -i "$LAN_IF" -p udp --dport "$DNS_PORT"  -j ACCEPT
+  # DNS from LAN -> Tor DNSPort
+  iptables -t nat -A PREROUTING -i "$LAN_IF" -p udp --dport 53 -j REDIRECT --to-ports "$DNS_PORT"
+  iptables -t nat -A PREROUTING -i "$LAN_IF" -p tcp --dport 53 -j REDIRECT --to-ports "$DNS_PORT"
+  # never touch traffic to the router / LAN / private ranges (keeps mgmt + LAN-to-LAN working)
+  for net in "$LAN_NET" 127.0.0.0/8 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16; do
+    iptables -t nat -A PREROUTING -i "$LAN_IF" -d "$net" -j RETURN
+  done
+  # everything else (LAN TCP) -> Tor TransPort
+  iptables -t nat -A PREROUTING -i "$LAN_IF" -p tcp --syn -j REDIRECT --to-ports "$TRANS_PORT"
+  ok "LAN now routed through Tor."
+}
+
+# --- optionally route the ROUTER's own traffic too (tor uid excluded => no loop) ---
+rules_add_router(){
+  say "routing the router's OWN traffic through Tor (excluding tor uid $TOR_UID) ..."
+  iptables -t nat -A OUTPUT -m owner --uid-owner "$TOR_UID" -j RETURN
+  iptables -t nat -A OUTPUT -o lo -j RETURN
+  for net in "$LAN_NET" 127.0.0.0/8 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16; do
+    iptables -t nat -A OUTPUT -d "$net" -j RETURN
+  done
+  iptables -t nat -A OUTPUT -p udp --dport 53 -j REDIRECT --to-ports "$DNS_PORT"
+  iptables -t nat -A OUTPUT -p tcp --syn -j REDIRECT --to-ports "$TRANS_PORT"
+  ok "router's own traffic now routed through Tor."
+}
+
+rules_del(){
+  say "removing transparent-proxy rules ..."
+  # flush only our nat chains' relevant rules by replaying deletes
+  iptables -t nat -D PREROUTING -i "$LAN_IF" -p udp --dport 53 -j REDIRECT --to-ports "$DNS_PORT" 2>/dev/null
+  iptables -t nat -D PREROUTING -i "$LAN_IF" -p tcp --dport 53 -j REDIRECT --to-ports "$DNS_PORT" 2>/dev/null
+  for net in "$LAN_NET" 127.0.0.0/8 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16; do
+    iptables -t nat -D PREROUTING -i "$LAN_IF" -d "$net" -j RETURN 2>/dev/null
+    iptables -t nat -D OUTPUT -d "$net" -j RETURN 2>/dev/null
+  done
+  iptables -t nat -D PREROUTING -i "$LAN_IF" -p tcp --syn -j REDIRECT --to-ports "$TRANS_PORT" 2>/dev/null
+  iptables -t nat -D OUTPUT -m owner --uid-owner "$TOR_UID" -j RETURN 2>/dev/null
+  iptables -t nat -D OUTPUT -o lo -j RETURN 2>/dev/null
+  iptables -t nat -D OUTPUT -p udp --dport 53 -j REDIRECT --to-ports "$DNS_PORT" 2>/dev/null
+  iptables -t nat -D OUTPUT -p tcp --syn -j REDIRECT --to-ports "$TRANS_PORT" 2>/dev/null
+  iptables -D INPUT -i "$LAN_IF" -p tcp --dport "$TRANS_PORT" -j ACCEPT 2>/dev/null
+  iptables -D INPUT -i "$LAN_IF" -p udp --dport "$DNS_PORT" -j ACCEPT 2>/dev/null
+  ok "rules removed; LAN back to normal."
+}
+
+status(){
+  echo "== tor process =="; pidof tor >/dev/null && ok "running (pid $(pidof tor))" || warn "not running"
+  echo "== bootstrap =="; grep -i Bootstrapped "$LOG" 2>/dev/null | tail -1
+  echo "== listeners =="; netstat -ltn 2>/dev/null | grep -E "$TRANS_PORT|$SOCKS_PORT"
+  echo "== nat redirect rules =="; iptables -t nat -S PREROUTING | grep -E "REDIRECT|RETURN" | head
+}
+
+selftest(){
+  say "testing the router's own Tor exit (temporary SOCKS test)..."
+  # use tor's SOCKS via a tiny check — needs a fetch tool; try wget/curl else skip
+  if command -v curl >/dev/null 2>&1; then
+    curl -s -m 25 --socks5-hostname 127.0.0.1:$SOCKS_PORT https://check.torproject.org/api/ip
+  elif command -v wget >/dev/null 2>&1; then
+    wget -q -O- --timeout=25 https://check.torproject.org/api/ip
+  else
+    warn "no curl/wget on device — test from a LAN client's browser at https://check.torproject.org"
+  fi
+  echo
+}
+
+case "${1:-}" in
+  start)      start_tor; rules_add_lan ;;
+  stop)       rules_del; stop_tor ;;
+  restart)    rules_del; stop_tor; sleep 1; start_tor; rules_add_lan ;;
+  router-on)  rules_add_router ;;
+  status)     status ;;
+  test)       selftest ;;
+  *) echo "usage: $0 {start|stop|restart|status|test|router-on}"; exit 1 ;;
+esac
